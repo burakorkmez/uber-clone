@@ -13,22 +13,12 @@ import { Spacing } from '@/constants/theme';
 import { milesBetween, type Coords } from '@/convex/trip';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useTheme } from '@/hooks/use-theme';
+import { regionAround } from '@/lib/geo';
 import { useMe } from '@/lib/me';
 
 // ponytail: placeholder until the launch city is chosen (section 5 in plan.md)
 const CITY = { latitude: 37.7793, longitude: -122.4193 };
 const CLOSE = { latitudeDelta: 0.02, longitudeDelta: 0.02 };
-
-/** A region with room around both points. */
-function regionAround(a: Coords, b: Coords) {
-  const span = (x: number, y: number) => Math.max(0.006, Math.abs(x - y) * 1.7);
-  return {
-    latitude: (a.latitude + b.latitude) / 2,
-    longitude: (a.longitude + b.longitude) / 2,
-    latitudeDelta: span(a.latitude, b.latitude),
-    longitudeDelta: span(a.longitude, b.longitude),
-  };
-}
 
 /** Changes when the map should move by itself: often enough to keep up, rarely enough to look around in peace. */
 function viewKey(from?: Coords, to?: Coords) {

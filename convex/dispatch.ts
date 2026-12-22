@@ -16,11 +16,24 @@ export const locationOf = (ctx: QueryCtx, driverId: Id<'users'>) =>
     .withIndex('by_driver', (q) => q.eq('driverId', driverId))
     .unique();
 
+export const driverOf = (ctx: QueryCtx, userId: Id<'users'>) =>
+  ctx.db
+    .query('drivers')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .unique();
+
+/** The ride on the driver's screen. Never more than one, because accepting a trip closes a cancelled one. */
 export const openRideOf = (ctx: QueryCtx, driverId: Id<'users'>) =>
   ctx.db
     .query('rides')
     .withIndex('by_driver', (q) => q.eq('driverId', driverId).eq('driverOpen', true))
     .first();
+
+/** Whether a ride keeps the driver from taking another. A cancelled one doesn't, even before they've seen the notice. */
+export async function isBusy(ctx: QueryCtx, driverId: Id<'users'>) {
+  const ride = await openRideOf(ctx, driverId);
+  return !!ride && ride.status !== 'cancelled';
+}
 
 export const pendingOfferOf = (ctx: QueryCtx, driverId: Id<'users'>) =>
   ctx.db
@@ -39,38 +52,37 @@ export async function offerNext(ctx: MutationCtx, rideId: Id<'rides'>) {
   if (offers.some((offer) => offer.status === 'pending')) return;
 
   const now = Date.now();
-  if (now - ride.searchingSince >= SEARCH_MS) {
+  const deadline = ride.searchingSince + SEARCH_MS;
+  if (now >= deadline) {
     await ctx.db.patch('rides', rideId, { status: 'no_drivers', endedAt: now });
     return;
   }
 
   const asked = new Set(offers.map((offer) => offer.driverId));
-  // ponytail: looks at every online driver. Use the geospatial component past about 200 online at once.
-  const online = await ctx.db
-    .query('drivers')
-    .withIndex('by_online', (q) => q.eq('isOnline', true))
-    .take(500);
-  const nearby: { driverId: Id<'users'>; miles: number }[] = [];
-  for (const { userId, status } of online) {
-    if (status !== 'approved' || asked.has(userId)) continue;
-    const location = await locationOf(ctx, userId);
-    if (!location || now - location.updatedAt > FRESH_MS) continue;
-    const miles = milesBetween(location, ride.pickup);
-    if (miles <= RADIUS_MILES) nearby.push({ driverId: userId, miles });
-  }
-  nearby.sort((a, b) => a.miles - b.miles);
+  // Starts from phones heard from in the last minute, so closed apps never crowd out a driver who's there.
+  // ponytail: reads every live driver, nearby or not. Use the geospatial component past about 200 at once.
+  const live = await ctx.db
+    .query('driverLocations')
+    .withIndex('by_updated', (q) => q.gte('updatedAt', now - FRESH_MS))
+    .collect();
+  const nearby = live
+    .map((location) => ({ driverId: location.driverId, location, miles: milesBetween(location, ride.pickup) }))
+    .filter(({ driverId, miles }) => miles <= RADIUS_MILES && !asked.has(driverId))
+    .sort((a, b) => a.miles - b.miles);
 
-  for (const { driverId } of nearby) {
-    if ((await openRideOf(ctx, driverId)) || (await pendingOfferOf(ctx, driverId))) continue;
-    const location = await locationOf(ctx, driverId);
+  for (const { driverId, location } of nearby) {
+    const driver = await driverOf(ctx, driverId);
+    if (!driver?.isOnline || driver.status !== 'approved') continue;
+    if ((await isBusy(ctx, driverId)) || (await pendingOfferOf(ctx, driverId))) continue;
+    const expiresAt = Math.min(now + OFFER_SECONDS * 1000, deadline);
     const offerId = await ctx.db.insert('offers', {
       rideId,
       driverId,
       status: 'pending',
-      pickupMiles: estimateTrip(location!, ride.pickup).miles,
-      expiresAt: now + OFFER_SECONDS * 1000,
+      pickupMiles: estimateTrip(location, ride.pickup).miles,
+      expiresAt,
     });
-    await ctx.scheduler.runAfter(OFFER_SECONDS * 1000, internal.dispatch.expire, { offerId });
+    await ctx.scheduler.runAfter(expiresAt - now, internal.dispatch.expire, { offerId });
     return;
   }
   await ctx.scheduler.runAfter(RETRY_MS, internal.dispatch.retry, { rideId, since: ride.searchingSince });

@@ -64,9 +64,7 @@ export default defineSchema({
     // Changed by hand in the Convex dashboard for now.
     status: v.union(v.literal('pending'), v.literal('approved'), v.literal('rejected')),
     isOnline: v.boolean(),
-  })
-    .index('by_user', ['userId'])
-    .index('by_online', ['isOnline']),
+  }).index('by_user', ['userId']),
 
   // One row per driver, kept apart from `drivers` because it changes every few seconds.
   driverLocations: defineTable({
@@ -75,7 +73,9 @@ export default defineSchema({
     longitude: v.number(),
     heading: v.number(), // degrees clockwise from north
     updatedAt: v.number(),
-  }).index('by_driver', ['driverId']),
+  })
+    .index('by_driver', ['driverId'])
+    .index('by_updated', ['updatedAt']),
 
   rides: defineTable({
     riderId: v.id('users'),

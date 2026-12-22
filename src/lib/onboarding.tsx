@@ -12,8 +12,9 @@ import type { Place } from '@/lib/places';
 
 const blank = {
   role: undefined as Me['role'] | undefined,
-  firstName: '',
-  lastName: '',
+  // Undefined until they type, so a name they cleared stays cleared.
+  firstName: undefined as string | undefined,
+  lastName: undefined as string | undefined,
   phone: '',
   uses: [] as Me['uses'],
   home: undefined as Place | undefined,
@@ -87,7 +88,7 @@ export function useOnboarding(step: Step) {
     setError(null);
     setFirstVisit(true); // before saving, because the home screen can open before the save returns
     try {
-      const { firstName, lastName, phone } = draft;
+      const { firstName = '', lastName = '', phone } = draft;
       await save({
         firstName,
         lastName,

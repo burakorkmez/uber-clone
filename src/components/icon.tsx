@@ -31,5 +31,6 @@ export type IconName = keyof typeof icons;
 
 export function Icon({ name, size = 22, color = 'text' }: { name: IconName; size?: number; color?: ThemeColor }) {
   const theme = useTheme();
-  return <SymbolView name={icons[name]} size={size} tintColor={theme[color]} accessible={false} />;
+  const { ios, android } = icons[name];
+  return <SymbolView name={{ ios, android, web: android }} size={size} tintColor={theme[color]} accessible={false} />;
 }

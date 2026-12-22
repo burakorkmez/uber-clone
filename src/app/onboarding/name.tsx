@@ -12,8 +12,8 @@ export default function Name() {
   const { user } = useUser();
   const last = useRef<TextInputInstance>(null);
   // Apple and Google usually share a name, so start from that.
-  const firstName = draft.firstName || user?.firstName || '';
-  const lastName = draft.lastName || user?.lastName || '';
+  const firstName = draft.firstName ?? user?.firstName ?? '';
+  const lastName = draft.lastName ?? user?.lastName ?? '';
   const valid = !checkName(firstName) && !checkName(lastName);
 
   function submit() {

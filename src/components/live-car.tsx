@@ -5,6 +5,7 @@ import { useReducedMotion } from 'react-native-reanimated';
 
 import { Car } from '@/components/car';
 import { milesBetween, type Coords } from '@/convex/trip';
+import { wrapDegrees } from '@/lib/geo';
 
 export type CarPosition = Coords & { heading: number };
 
@@ -24,14 +25,15 @@ function useGlide(target: CarPosition) {
     const from = at.current;
     // After a gap, jump there instead of flying across the city.
     const jump = reduced || milesBetween(from, { latitude, longitude }) > 0.5;
-    const turn = ((((heading - from.heading) % 360) + 540) % 360) - 180; // the short way round
+    const turn = wrapDegrees(heading - from.heading);
+    const across = wrapDegrees(longitude - from.longitude);
     let start: number | undefined;
     let frame = requestAnimationFrame(function step(now) {
       start ??= now;
       const t = jump ? 1 : Math.min(1, (now - start) / GLIDE_MS);
       at.current = {
         latitude: from.latitude + (latitude - from.latitude) * t,
-        longitude: from.longitude + (longitude - from.longitude) * t,
+        longitude: wrapDegrees(from.longitude + across * t),
         heading: from.heading + turn * Math.min(1, t * 6), // cars turn faster than they travel
       };
       setShown(at.current);

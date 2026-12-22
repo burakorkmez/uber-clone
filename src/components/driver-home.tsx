@@ -32,11 +32,15 @@ export function DriverHome({ driver }: { driver: DriverProfile }) {
   const setOnline = useMutation(api.drivers.setOnline);
   const { busy, error, submit } = useSubmit();
 
-  const ride = useQuery(api.rides.current);
+  const current = useQuery(api.rides.current);
   const offer = useQuery(api.rides.offer);
+  // A new trip matters more than the notice that the last one was cancelled.
+  const ride = offer && current?.status === 'cancelled' ? null : current;
   const moving = ride?.status === 'accepted' || ride?.status === 'arrived' || ride?.status === 'in_progress';
-  useShareLocation(coords, driver.isOnline, moving ? 4000 : 15_000);
-  useStatusHaptics(ride && ride.status, feel);
+  const approved = driver.status === 'approved';
+  const sharing = moving || (driver.isOnline && approved);
+  useShareLocation(coords, sharing, moving ? 4000 : 15_000);
+  useStatusHaptics(current && current.status, feel);
 
   // The approval arrives while they're looking at this screen, so let them feel it.
   const previous = useRef(driver.status);
@@ -53,8 +57,23 @@ export function DriverHome({ driver }: { driver: DriverProfile }) {
   const planned = shifts.filter(({ shift }) => driver.shifts.includes(shift)).map(({ title }) => title);
   const pending = driver.status === 'pending';
 
+  const problem = error && (
+    <ThemedText type="small" color="danger" accessibilityLiveRegion="polite">
+      {error}
+    </ThemedText>
+  );
+  const onlineButton = (
+    <Button
+      label={driver.isOnline ? 'Go offline' : 'Go online'}
+      variant={driver.isOnline ? 'secondary' : 'primary'}
+      busy={busy}
+      disabled={ride === undefined || (!driver.isOnline && location === 'loading')}
+      onPress={() => submit(() => setOnline({ online: !driver.isOnline }))}
+    />
+  );
+
   const idle =
-    driver.status !== 'approved' ? (
+    !approved ? (
       <>
         <HomeHeading
           title={pending ? `${isFirstVisit() ? 'Welcome' : 'Hang tight'}, ${me.firstName}` : 'We couldn’t approve you'}
@@ -65,6 +84,8 @@ export function DriverHome({ driver }: { driver: DriverProfile }) {
           }
           pose="clipboard"
         />
+        {problem}
+        {driver.isOnline && onlineButton}
         <View>
           <PlaceRow icon="check" title="Your profile" detail="Done" />
           <PlaceRow icon="car" title={car} detail={pending ? 'In review' : 'Reviewed'} />
@@ -84,21 +105,11 @@ export function DriverHome({ driver }: { driver: DriverProfile }) {
           }
           pose="driver"
         />
-        {error && (
-          <ThemedText type="small" color="danger" accessibilityLiveRegion="polite">
-            {error}
-          </ThemedText>
-        )}
+        {problem}
         {location === 'off' && !driver.isOnline ? (
           <Button label="Turn on location to drive" onPress={turnOn} />
         ) : (
-          <Button
-            label={driver.isOnline ? 'Go offline' : 'Go online'}
-            variant={driver.isOnline ? 'secondary' : 'primary'}
-            busy={busy}
-            disabled={location === 'loading' || ride === undefined}
-            onPress={() => submit(() => setOnline({ online: !driver.isOnline }))}
-          />
+          onlineButton
         )}
         <View>
           <PlaceRow icon="car" title={car} detail="Your car" />
@@ -118,8 +129,8 @@ export function DriverHome({ driver }: { driver: DriverProfile }) {
 
   return (
     <HomeLayout coords={coords} pickup={trip?.pickup} dropoff={trip?.dropoff} leg={leg}>
-      {driver.isOnline && <KeepAwake />}
-      {location === 'off' && driver.isOnline && (
+      {sharing && <KeepAwake />}
+      {location === 'off' && sharing && (
         <PlaceRow
           icon="locationOff"
           title="Location is off"

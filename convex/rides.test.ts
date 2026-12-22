@@ -49,6 +49,15 @@ type Person = Awaited<ReturnType<typeof setup>>['ada'];
 const status = async (as: Person) => (await as.query(api.rides.current))?.status;
 const take = async (as: Person) => as.mutation(api.rides.accept, { offerId: (await as.query(api.rides.offer))!.id });
 const rideId = async (as: Person) => (await as.query(api.rides.current))!.id;
+/** The ride and driver on this person's screen, which is what cancelling acts on. */
+const seen = async (as: Person) => {
+  const { id, driver } = (await as.query(api.rides.current))!;
+  return { rideId: id, driverId: driver?.id ?? null };
+};
+const setStatus = (t: Awaited<ReturnType<typeof setup>>['t'], status: 'approved' | 'rejected') =>
+  t.run(async (ctx) => {
+    for (const row of await ctx.db.query('drivers').collect()) await ctx.db.patch('drivers', row._id, { status });
+  });
 
 test('a whole trip, live on both sides', async () => {
   const { ada, driver } = await setup();
@@ -139,12 +148,12 @@ test('cancelling', async () => {
   await ada.mutation(api.rides.request, trip);
   await take(sam);
   // The driver backs out: the passenger keeps searching and the next driver is asked at once.
-  await sam.mutation(api.rides.cancel, { rideId: await rideId(sam) });
+  await sam.mutation(api.rides.cancel, await seen(sam));
   expect(await ada.query(api.rides.current)).toMatchObject({ status: 'searching', lostDriver: true, driver: null });
   expect(await sam.query(api.rides.current)).toBeNull();
   await take(kim);
   // The passenger backs out: the driver is told.
-  await ada.mutation(api.rides.cancel, { rideId: await rideId(ada) });
+  await ada.mutation(api.rides.cancel, await seen(ada));
   expect(await ada.query(api.rides.current)).toBeNull();
   expect(await status(kim)).toBe('cancelled');
   await kim.mutation(api.rides.dismiss, { rideId: await rideId(kim) });
@@ -154,7 +163,7 @@ test('cancelling', async () => {
   await ada.mutation(api.rides.request, trip);
   const asked = (await lee.query(api.rides.offer)) ? lee : (await sam.query(api.rides.offer)) ? sam : kim;
   const { id } = (await asked.query(api.rides.offer))!;
-  await ada.mutation(api.rides.cancel, { rideId: await rideId(ada) });
+  await ada.mutation(api.rides.cancel, await seen(ada));
   expect(await asked.query(api.rides.offer)).toBeNull();
   await expect(asked.mutation(api.rides.accept, { offerId: id })).rejects.toThrow('anymore');
 });
@@ -164,14 +173,15 @@ test('a silent driver can be replaced only after 2 minutes', async () => {
   const sam = await driver('sam', near);
   await ada.mutation(api.rides.request, trip);
   await take(sam);
-  const id = await rideId(ada);
-  await expect(ada.mutation(api.rides.findAnotherDriver, { rideId: id })).rejects.toThrow('back online');
+  const ride = await seen(ada);
+  const id = ride.rideId;
+  await expect(ada.mutation(api.rides.findAnotherDriver, ride)).rejects.toThrow('back online');
   await sam.mutation(api.rides.advance, { rideId: id, to: 'arrived' });
   await sam.mutation(api.rides.advance, { rideId: id, to: 'in_progress' });
-  await expect(ada.mutation(api.rides.cancel, { rideId: id })).rejects.toThrow('started');
-  await expect(sam.mutation(api.rides.cancel, { rideId: id })).rejects.toThrow('started');
+  await expect(ada.mutation(api.rides.cancel, { ...ride, endTrip: true })).rejects.toThrow('started');
+  await expect(sam.mutation(api.rides.cancel, ride)).rejects.toThrow('started');
   vi.advanceTimersByTime(120_005);
-  await ada.mutation(api.rides.cancel, { rideId: id });
+  await ada.mutation(api.rides.cancel, { ...ride, endTrip: true });
   expect(await status(sam)).toBe('cancelled');
 });
 
@@ -190,7 +200,7 @@ test('steps can’t be skipped, and strangers and passengers can’t take them',
   for (const stranger of [eve, mal, t as unknown as Person]) {
     expect(await stranger.query(api.rides.driverLocation, { rideId: id })).toBeNull();
     expect(await stranger.query(api.rides.current)).toBeNull();
-    await expect(stranger.mutation(api.rides.cancel, { rideId: id })).rejects.toThrow('anymore');
+    await expect(stranger.mutation(api.rides.cancel, await seen(ada))).rejects.toThrow('anymore');
   }
   await expect(sam.mutation(api.rides.request, trip)).rejects.toThrow('Only passengers');
 });
@@ -202,4 +212,105 @@ test('the server sets the price', async () => {
   await ada.mutation(api.rides.request, { ...trip, fareCents: 999_999 });
   expect((await t.run((ctx) => ctx.db.query('rides').first()))?.fareCents).toBe(trip.fareCents);
   expect(estimateTrip(pickup, pickup).fareCents).toBe(700); // minimum
+});
+
+test('an offer lasts 15 seconds, but never past the end of the search', async () => {
+  const { ada, driver, wait } = await setup();
+  const sam = await driver('sam', near);
+  await ada.mutation(api.rides.request, trip);
+  const { id, expiresAt } = (await sam.query(api.rides.offer))!;
+  expect((expiresAt - Date.now()) / 1000).toBeCloseTo(15, 1); // the test clock drifts by a millisecond
+  await sam.mutation(api.rides.decline, { offerId: id });
+  for (let i = 0; i < 16; i++) await wait(10_000);
+  const late = await driver('late', near);
+  await wait(10_000);
+  const left = (await late.query(api.rides.offer))!.expiresAt - Date.now();
+  expect(left).toBeGreaterThan(5000);
+  expect(left).toBeLessThan(10_000);
+  await wait(left);
+  expect(await late.query(api.rides.offer)).toBeNull();
+  expect(await status(ada)).toBe('no_drivers');
+});
+
+test('a driver who loses approval can’t take a trip, but can finish one and stop sharing', async () => {
+  const { t, ada, driver } = await setup();
+  const sam = await driver('sam', near);
+  const latitude = async () => (await t.run((ctx) => ctx.db.query('driverLocations').first()))?.latitude;
+  await ada.mutation(api.rides.request, trip);
+  await setStatus(t, 'rejected');
+  await expect(take(sam)).rejects.toThrow('right now');
+  expect(await status(ada)).toBe('searching');
+  await sam.mutation(api.drivers.shareLocation, { ...near, latitude: 37.1 });
+  expect(await latitude()).toBe(near.latitude); // waiting: not kept
+
+  await setStatus(t, 'approved');
+  await take(sam);
+  await setStatus(t, 'rejected');
+  await sam.mutation(api.drivers.shareLocation, { ...near, latitude: 37.2 });
+  expect(await latitude()).toBe(37.2); // the passenger still needs it
+  const id = await rideId(sam);
+  for (const to of ['arrived', 'in_progress', 'completed'] as const) await sam.mutation(api.rides.advance, { rideId: id, to });
+  await sam.mutation(api.rides.dismiss, { rideId: id });
+  await sam.mutation(api.drivers.setOnline, { online: false });
+  expect((await sam.query(api.users.me))?.driver?.isOnline).toBe(false);
+  await expect(sam.mutation(api.drivers.setOnline, { online: true })).rejects.toThrow('approved');
+});
+
+test('an old prompt can’t cancel another driver’s trip', async () => {
+  const { ada, driver } = await setup();
+  const sam = await driver('sam', near);
+  const kim = await driver('kim', further);
+  await ada.mutation(api.rides.request, trip);
+  const searching = await seen(ada);
+  await take(sam);
+  await expect(ada.mutation(api.rides.cancel, searching)).rejects.toThrow('changed');
+  const withSam = await seen(ada);
+  await sam.mutation(api.rides.cancel, await seen(sam));
+  await take(kim);
+  await expect(ada.mutation(api.rides.cancel, withSam)).rejects.toThrow('changed');
+  vi.advanceTimersByTime(120_005); // Kim goes silent
+  await expect(ada.mutation(api.rides.findAnotherDriver, withSam)).rejects.toThrow('changed');
+
+  const withKim = await seen(ada);
+  await kim.mutation(api.rides.advance, { rideId: withKim.rideId, to: 'arrived' });
+  await kim.mutation(api.rides.advance, { rideId: withKim.rideId, to: 'in_progress' });
+  await expect(ada.mutation(api.rides.cancel, { ...withSam, endTrip: true })).rejects.toThrow('changed');
+  await expect(ada.mutation(api.rides.cancel, withKim)).rejects.toThrow('started'); // asked before it started
+  expect(await status(kim)).toBe('in_progress');
+  await ada.mutation(api.rides.cancel, { ...withKim, endTrip: true });
+  expect(await status(kim)).toBe('cancelled');
+});
+
+test('a cancelled driver is free at once, without closing the notice', async () => {
+  const { ada, rider, driver } = await setup();
+  const sam = await driver('sam', near);
+  const bob = await rider('bob');
+  await ada.mutation(api.rides.request, trip);
+  await take(sam);
+  await ada.mutation(api.rides.cancel, await seen(ada));
+  await sam.mutation(api.drivers.setOnline, { online: false });
+  await sam.mutation(api.drivers.setOnline, { online: true });
+  await bob.mutation(api.rides.request, trip);
+  expect(await status(sam)).toBe('cancelled');
+  await take(sam);
+  expect(await rideId(sam)).toBe(await rideId(bob)); // the new trip replaced the notice
+  await bob.mutation(api.rides.cancel, await seen(bob));
+  await sam.mutation(api.rides.dismiss, { rideId: await rideId(sam) });
+  expect(await sam.query(api.rides.current)).toBeNull(); // and the old notice doesn't come back
+});
+
+test('closed apps don’t crowd out a driver who’s there', async () => {
+  const { t, ada, driver } = await setup();
+  await t.run(async (ctx) => {
+    const gone = { firstName: 'Gone', lastName: 'Driver', phone: '+14155550123', role: 'driver' as const };
+    const vehicle = { make: 'Toyota', model: 'Camry', year: 2022, color: 'Blue', plate: '8ABC123' };
+    for (let i = 0; i < 501; i++) {
+      const userId = await ctx.db.insert('users', { ...gone, tokenIdentifier: `gone-${i}` });
+      await ctx.db.insert('drivers', { userId, vehicle, licenseNumber: 'X1234', shifts: [], status: 'approved', isOnline: true });
+      await ctx.db.insert('driverLocations', { ...near, driverId: userId, updatedAt: Date.now() - 61_000 });
+    }
+  });
+  const sam = await driver('sam', near);
+  await ada.mutation(api.rides.request, trip);
+  expect(await sam.query(api.rides.offer)).not.toBeNull();
 });

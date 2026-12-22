@@ -97,7 +97,7 @@ export function DriverRide({ ride, coords }: { ride: Ride; coords?: Coords }) {
       disabled={busy}
       onPress={() =>
         confirm('Cancel this trip?', `We’ll find another driver for ${riderName}.`, 'Cancel trip', () =>
-          submit(() => cancel({ rideId })),
+          submit(() => cancel({ rideId, driverId: ride.driver?.id ?? null })),
         )
       }
     />

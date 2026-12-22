@@ -11,7 +11,7 @@ import { api } from '@/convex/_generated/api';
 import { DRIVER_LOST_SECONDS, estimateTrip, type Coords } from '@/convex/trip';
 import { useTheme } from '@/hooks/use-theme';
 import { formatFare, formatTrip } from '@/lib/format';
-import { confirm, useSecondsSince, useSubmit, type Ride } from '@/lib/ride';
+import { confirm, useClockOffset, useSecondsSince, useSubmit, type Ride } from '@/lib/ride';
 
 const RECONNECTING_SECONDS = 20;
 
@@ -22,10 +22,12 @@ export function PassengerRide({ ride, car }: { ride: Ride; car?: Coords & { upda
   const dismiss = useMutation(api.rides.dismiss);
   const findAnother = useMutation(api.rides.findAnotherDriver);
   const { busy, error, submit } = useSubmit();
-  const silent = useSecondsSince(car?.updatedAt);
+  const offset = useClockOffset();
+  const silent = useSecondsSince(car?.updatedAt, car && offset !== undefined ? car.updatedAt - offset : undefined);
 
   const { id: rideId, status, pickup, dropoff, fareCents } = ride;
   const driver = ride.driver?.firstName ?? 'Your driver';
+  const driverId = ride.driver?.id ?? null;
   const minutes = car && estimateTrip(car, status === 'in_progress' ? dropoff : pickup).minutes;
 
   const problem = error && (
@@ -43,7 +45,7 @@ export function PassengerRide({ ride, car }: { ride: Ride; car?: Coords & { upda
           'Cancel this ride?',
           ride.driver ? `${driver} is already on the way. Cancelling is free.` : 'Cancelling is free.',
           'Cancel ride',
-          () => submit(() => cancel({ rideId })),
+          () => submit(() => cancel({ rideId, driverId })),
         )
       }
     />
@@ -120,7 +122,7 @@ export function PassengerRide({ ride, car }: { ride: Ride; car?: Coords & { upda
       {started && <PlaceRow icon="cash" title={formatFare(fareCents)} detail="Pay in cash when you arrive" />}
       {problem}
       {lost && !started && (
-        <Button label="Find another driver" busy={busy} onPress={() => submit(() => findAnother({ rideId }))} />
+        <Button label="Find another driver" busy={busy} onPress={() => submit(() => findAnother({ rideId, driverId }))} />
       )}
       {lost && started && (
         <Button
@@ -129,7 +131,7 @@ export function PassengerRide({ ride, car }: { ride: Ride; car?: Coords & { upda
           busy={busy}
           onPress={() =>
             confirm('End this ride?', `We can’t reach ${driver}’s phone. Only end it if your trip is over.`, 'End ride', () =>
-              submit(() => cancel({ rideId })),
+              submit(() => cancel({ rideId, driverId, endTrip: true })),
             )
           }
         />

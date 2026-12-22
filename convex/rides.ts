@@ -2,11 +2,12 @@ import { ConvexError, v } from 'convex/values';
 
 import type { Doc, Id } from './_generated/dataModel';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
-import { locationOf, offerNext, openRideOf, pass, pendingOfferOf, release } from './dispatch';
+import { driverOf, locationOf, offerNext, openRideOf, pass, pendingOfferOf, release } from './dispatch';
 import { place } from './schema';
 import { checkTrip, DRIVER_LOST_SECONDS, estimateTrip } from './trip';
 import { cleanPlace, currentUser } from './users';
 
+const CHANGED = 'This ride has changed. Check the screen and try again.';
 const ENDED = ['completed', 'cancelled', 'no_drivers'];
 
 const openRideOfRider = (ctx: QueryCtx, riderId: Id<'users'>) =>
@@ -39,12 +40,7 @@ export const current = query({
     if (!ride) return null;
     const rider = await ctx.db.get('users', ride.riderId);
     const driver = ride.driverId && (await ctx.db.get('users', ride.driverId));
-    const profile =
-      driver &&
-      (await ctx.db
-        .query('drivers')
-        .withIndex('by_user', (q) => q.eq('userId', driver._id))
-        .unique());
+    const profile = driver && (await driverOf(ctx, driver._id));
     return {
       id: ride._id,
       status: ride.status,
@@ -55,7 +51,7 @@ export const current = query({
       fareCents: ride.fareCents,
       lostDriver: ride.lostDriver,
       riderName: rider?.firstName ?? 'your passenger',
-      driver: driver && profile ? { firstName: driver.firstName, vehicle: profile.vehicle } : null,
+      driver: driver && profile ? { id: driver._id, firstName: driver.firstName, vehicle: profile.vehicle } : null,
     };
   },
 });
@@ -74,6 +70,9 @@ export const driverLocation = query({
     return { latitude, longitude, heading, updatedAt };
   },
 });
+
+/** The time here, for phones whose clock is wrong. A mutation, because query results are cached. */
+export const serverTime = mutation({ args: {}, handler: async () => Date.now() });
 
 /** The trip this driver is being asked to take, or null. */
 export const offer = query({
@@ -136,10 +135,14 @@ export const accept = mutation({
     const found = await myOffer(ctx, offerId);
     if (found.status === 'accepted') return; // a retry after a dropped connection
     const ride = await ctx.db.get('rides', found.rideId);
-    const free = !(await openRideOf(ctx, found.driverId));
+    const open = await openRideOf(ctx, found.driverId);
+    const free = !open || open.status === 'cancelled';
     if (found.status !== 'pending' || Date.now() > found.expiresAt || ride?.status !== 'searching' || !free) {
       throw new ConvexError('That trip isn’t available anymore.');
     }
+    // They may have lost their approval since the offer went out.
+    if ((await driverOf(ctx, found.driverId))?.status !== 'approved') throw new ConvexError('You can’t take trips right now.');
+    if (open) await ctx.db.patch('rides', open._id, { driverOpen: false });
     await ctx.db.patch('offers', offerId, { status: 'accepted' });
     await ctx.db.patch('rides', ride._id, {
       status: 'accepted',
@@ -170,25 +173,33 @@ export const advance = mutation({
     if (side !== 'driver') throw new ConvexError('Only the driver can do that.');
     if (ride.status === to) return;
     const from = { arrived: 'accepted', in_progress: 'arrived', completed: 'in_progress' }[to];
-    if (ride.status !== from) throw new ConvexError('This ride has changed. Check the screen and try again.');
+    if (ride.status !== from) throw new ConvexError(CHANGED);
     const time = { arrived: 'arrivedAt', in_progress: 'startedAt', completed: 'endedAt' }[to];
     await ctx.db.patch('rides', rideId, { status: to, [time]: Date.now() });
   },
 });
 
+/** The driver on the person's screen when they decided. Nobody drives the same ride twice, so this names one assignment. */
+const seenDriver = v.union(v.id('users'), v.null());
+
 /** Passenger: ends the ride. Driver: hands it back, and we look for someone else. */
 export const cancel = mutation({
-  args: { rideId: v.id('rides') },
-  handler: async (ctx, { rideId }) => {
+  args: {
+    rideId: v.id('rides'),
+    driverId: seenDriver,
+    endTrip: v.optional(v.boolean()), // they were asked about ending a trip that had started
+  },
+  handler: async (ctx, { rideId, driverId, endTrip }) => {
     const { ride, side } = await myRide(ctx, rideId);
     if (ride.status === 'cancelled') return;
+    if ((ride.driverId ?? null) !== driverId) throw new ConvexError(CHANGED);
     const started = !['searching', 'accepted', 'arrived'].includes(ride.status);
     if (side === 'driver') {
       if (started) throw new ConvexError('You can’t cancel after the trip has started.');
       return release(ctx, ride);
     }
     // Otherwise a driver whose phone died would leave the passenger stuck in the trip.
-    if (started && !(ride.status === 'in_progress' && (await isDriverLost(ctx, ride)))) {
+    if (started && !(endTrip && ride.status === 'in_progress' && (await isDriverLost(ctx, ride)))) {
       throw new ConvexError('You can’t cancel after the trip has started.');
     }
     await ctx.db.patch('rides', rideId, { status: 'cancelled', riderOpen: false, endedAt: Date.now() });
@@ -204,9 +215,10 @@ export const cancel = mutation({
 
 /** For a passenger whose driver went silent before pickup. */
 export const findAnotherDriver = mutation({
-  args: { rideId: v.id('rides') },
-  handler: async (ctx, { rideId }) => {
+  args: { rideId: v.id('rides'), driverId: seenDriver },
+  handler: async (ctx, { rideId, driverId }) => {
     const { ride, side } = await myRide(ctx, rideId);
+    if ((ride.driverId ?? null) !== driverId) throw new ConvexError(CHANGED);
     if (side !== 'rider' || !['accepted', 'arrived'].includes(ride.status) || !(await isDriverLost(ctx, ride))) {
       throw new ConvexError('Your driver is back online.');
     }
